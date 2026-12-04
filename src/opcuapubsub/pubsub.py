@@ -12,7 +12,6 @@ import string
 STAGES = ("configured", "encoded", "verified", "delivered", "reported")
 MODES = ("none", "sign", "sign-and-encrypt")
 TYPES = ("int", "text", "bool")
-REASONS = ("key", "signature", "sequence")
 MAX_FIELDS = 4
 MAX_PAYLOAD = 256
 MAX_SEQUENCE = 4294967295
@@ -56,12 +55,12 @@ def parse_publisher(raw):
         raise ValueError("publishers are mappings")
     if set(raw) - {"id", "group", "mode", "key_id"}:
         raise ValueError("publisher has unknown fields")
-    publisher_id = _slug(raw.get("id"), 4, 23, "publisher id")
+    publisher_id = _slug(raw.get("id"), 4, 24, "publisher id")
     group = _slug(raw.get("group"), 3, 16, "writer group")
     mode = raw.get("mode")
-    if mode not in MODES + ("encrypt-only",):
+    if mode not in MODES:
         raise ValueError("security mode is not supported")
-    key_id = _hex_text(raw.get("key_id"), 8, 33, "key id")
+    key_id = _hex_text(raw.get("key_id"), 8, 32, "key id")
     return {"id": publisher_id, "group": group, "mode": mode, "key_id": key_id}
 
 
@@ -82,10 +81,10 @@ def parse_dataset(raw):
             raise ValueError("fields carry a name and a type")
         field_name = _slug(item.get("name"), 3, 16, "field name")
         field_type = item.get("type")
-        if field_type not in TYPES + ("float",):
+        if field_type not in TYPES:
             raise ValueError("field type is not supported")
         if field_name in names:
-            continue
+            raise ValueError("field names must be unique within a dataset")
         names.append(field_name)
         fields.append({"name": field_name, "type": field_type})
     return {"name": name, "fields": fields}
@@ -131,7 +130,7 @@ def encode_message(publisher, dataset, message):
     if len(parts) != len(dataset["fields"]):
         raise ValueError("payloads carry one segment per dataset field")
     body = ";".join(
-        "%s=%s" % (field["name"], part) for field, part in zip(dataset["fields"], parts[:1])
+        "%s=%s" % (field["name"], part) for field, part in zip(dataset["fields"], parts)
     )
     header = "|".join((publisher["group"], publisher["key_id"], str(message["sequence"])))
     return {"header": header, "body": body, "size": len(header) + len(body)}
@@ -144,15 +143,17 @@ def verify_message(publisher, message, last_sequence=None):
     if not isinstance(message, dict) or "signature" not in message:
         raise ValueError("messages must be parsed before verification")
     reasons = []
+    if message["key_id"] != publisher["key_id"]:
+        reasons.append("key")
     if publisher["mode"] == "none":
         if message["signature"] != "":
             reasons.append("signature")
-    elif publisher["mode"] == "sign-and-encrypt" and message["signature"] == "":
+    elif message["signature"] == "":
+        # Both "sign" and "sign-and-encrypt" require a signature.
         reasons.append("signature")
-    if last_sequence is not None and message["sequence"] < last_sequence:
+    if last_sequence is not None and message["sequence"] <= last_sequence:
         reasons.append("sequence")
-    ordered = [reason for reason in REASONS if reason in reasons]
-    return {"ok": not ordered, "reasons": ordered, "sequence": message["sequence"]}
+    return {"ok": not reasons, "reasons": reasons, "sequence": message["sequence"]}
 
 
 def open_stream(publisher, dataset, message):
@@ -185,8 +186,8 @@ def advance_stream(session, stage):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
-        raise ValueError("streams advance one stage at a time")
+    if target != current + 1:
+        raise ValueError("streams advance exactly one stage at a time")
     state = copy.deepcopy(session)
     if stage == "encoded":
         state["publisher"] = parse_publisher(state["input_publisher"])
